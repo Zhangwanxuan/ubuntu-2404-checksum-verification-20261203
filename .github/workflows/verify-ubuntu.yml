@@ -1,0 +1,98 @@
+
+name: Verify Ubuntu 24.04 signed checksums
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify:
+    if: ${{ github.run_number == 1 && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Authenticate Canonical checksum signature
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for tool in curl gpg gpgv python3; do
+            command -v "$tool" >/dev/null || exit 1
+          done
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir -m 700 "$work/gnupg"
+          export GNUPGHOME="$work/gnupg"
+
+          curl -fLsS --max-time 90 \
+            https://archive.ubuntu.com/ubuntu/project/ubuntu-archive-keyring.gpg \
+            -o "$work/ubuntu.gpg"
+
+          curl -fLsS --max-time 90 \
+            https://releases.ubuntu.com/24.04/SHA256SUMS \
+            -o "$work/SHA256SUMS"
+
+          curl -fLsS --max-time 90 \
+            https://releases.ubuntu.com/24.04/SHA256SUMS.gpg \
+            -o "$work/SHA256SUMS.gpg"
+
+          # Canonical's published CD Image signing key fingerprint
+          expected='843938DF228D22F7B3742BC0D94AA3F0EFE21092'
+
+          gpg --batch --show-keys --with-colons --fingerprint \
+            "$work/ubuntu.gpg" \
+            | awk -F: '$1 == "fpr" { print $10 }' \
+            | grep -Fxq "$expected" \
+            || { echo 'SIGNING_KEY=BLOCKED'; exit 1; }
+
+          gpgv --status-fd 1 \
+            --keyring "$work/ubuntu.gpg" \
+            "$work/SHA256SUMS.gpg" "$work/SHA256SUMS" \
+            > "$work/status.txt" 2> "$work/errors.txt" \
+            || { echo 'SIGNATURE=BLOCKED'; exit 1; }
+
+          grep -Eq "^\[GNUPG:\] VALIDSIG ${expected}([[:space:]]|$)" \
+            "$work/status.txt" \
+            || { echo 'SIGNER=BLOCKED'; exit 1; }
+
+          python3 - "$work/SHA256SUMS" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          pattern = re.compile(
+              r'ubuntu-24\.04\.(\d+)-live-server-amd64\.iso'
+          )
+          matches = {}
+
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              fields = line.split()
+              if len(fields) != 2:
+                  continue
+              if not re.fullmatch(r'[0-9a-fA-F]{64}', fields[0]):
+                  continue
+
+              filename = fields[1].removeprefix('*').removeprefix('./')
+              match = pattern.fullmatch(filename)
+
+              if match:
+                  if filename in matches:
+                      raise SystemExit('BLOCKED: duplicate ISO entry')
+                  matches[filename] = (
+                      int(match.group(1)),
+                      fields[0].lower()
+                  )
+
+          if not matches:
+              raise SystemExit('BLOCKED: no server ISO entry')
+
+          name = max(matches, key=lambda n: matches[n][0])
+
+          print('UBUNTU_SIGNATURE_VERIFIED=PASS')
+          print(f'UBUNTU_IMAGE_FILENAME={name}')
+          print(f'AUTHENTICATED_SHA256={matches[name][1]}')
+          print('ISO_DOWNLOADED=NO')
+          PY
